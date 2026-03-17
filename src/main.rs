@@ -1,10 +1,16 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Parser;
+use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS, Transport};
+use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
@@ -12,6 +18,7 @@ const PROXY_HOST: &str = "tunnel.balena-cloud.com";
 const PROXY_PORT: u16 = 443;
 // The proxy does not validate the username field in Basic auth
 const PSEUDO_USERNAME: &str = "pseudo_username";
+const OBSERVATION_SECS: u64 = 5;
 
 #[derive(Parser)]
 #[command(
@@ -21,12 +28,23 @@ const PSEUDO_USERNAME: &str = "pseudo_username";
 struct Cli {
     /// Device UUID
     uuid: String,
-    // Port to connect to on the device (default: 1883 for MQTT)
-    #[arg(short, long, default_value = "1883")]
-    port: u16,
     /// API token [env: BALENA_API_TOKEN] [fallback: ~/.balena/token]
     #[arg(long, env = "BALENA_API_TOKEN")]
     token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TopicSummary {
+    message_count: usize,
+    last_payload: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct Telemetry {
+    uuid: String,
+    observation_secs: u64,
+    message_count: usize,
+    topics: HashMap<String, TopicSummary>,
 }
 
 #[tokio::main]
@@ -49,18 +67,69 @@ async fn main() -> Result<()> {
         }
     };
 
-    eprintln!(
-        "Connecting tunnel: {}.balena:{} via tunnel.balena-cloud.com:443",
-        cli.uuid, cli.port
-    );
+    eprintln!("Connecting tunnel: {}.balena:1883 ...", cli.uuid);
+    let tunnel = connect_tunnel(&cli.uuid, 1883, &token).await?;
 
-    let _stream = connect_tunnel(&cli.uuid, cli.port, &token).await?;
+    eprintln!("Starting loopback shim ...");
+    let shim_port = loopback_shim(tunnel).await?;
 
-    println!(
-        "{}",
-        serde_json::json!({"status": "connected", "uuid": cli.uuid})
-    );
+    let mut opts = MqttOptions::new("sophon", "127.0.0.1", shim_port);
+    opts.set_transport(Transport::Tcp);
+    opts.set_clean_session(true);
 
+    let (client, mut eventloop) = AsyncClient::new(opts, 64);
+    client.subscribe("#", QoS::AtMostOnce).await?;
+
+    eprintln!("Collecting for {} seconds ...", OBSERVATION_SECS);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(OBSERVATION_SECS);
+    let mut messages: Vec<(String, Vec<u8>)> = Vec::new();
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, eventloop.poll()).await {
+            Ok(Ok(Event::Incoming(Packet::Publish(p)))) => {
+                messages.push((p.topic, p.payload.to_vec()));
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                eprintln!("MQTT error: {e}");
+                break;
+            }
+            Err(_) => break, // observation window elapsed
+        }
+    }
+
+    client.disconnect().await.ok();
+
+    // Aggregate by topic
+    let mut topics: HashMap<String, TopicSummary> = HashMap::new();
+    for (topic, payload) in &messages {
+        let entry = topics.entry(topic.clone()).or_insert(TopicSummary {
+            message_count: 0,
+            last_payload: serde_json::Value::Null,
+        });
+        entry.message_count += 1;
+        entry.last_payload = if let Ok(s) = std::str::from_utf8(payload) {
+            match serde_json::from_str::<serde_json::Value>(s) {
+                Ok(json) => json,
+                Err(_) => serde_json::Value::String(s.to_string()),
+            }
+        } else {
+            serde_json::Value::String(STANDARD.encode(payload))
+        };
+    }
+
+    let telemetry = Telemetry {
+        uuid: cli.uuid,
+        observation_secs: OBSERVATION_SECS,
+        message_count: messages.len(),
+        topics,
+    };
+
+    println!("{}", serde_json::to_string_pretty(&telemetry)?);
     Ok(())
 }
 
@@ -136,4 +205,27 @@ pub async fn connect_tunnel(
     }
 
     Ok(tls)
+}
+
+/// Bridges a tunnel stream to a local loopback TCP port.
+///
+/// Binds an ephemeral port on 127.0.0.1, spawns a task that accepts exactly
+/// one connection and splices it to the tunnel via `copy_bidirectional`, then
+/// returns the port number. Callers can point any TCP client (e.g. rumqttc)
+/// at 127.0.0.1:<port> and all traffic will flow transparently through the
+/// TLS tunnel to the remote device.
+pub async fn loopback_shim(tunnel: TlsStream<TcpStream>) -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+
+    tokio::spawn(async move {
+        if let Ok((mut local, _)) = listener.accept().await {
+            let mut tunnel = tunnel;
+            tokio::io::copy_bidirectional(&mut local, &mut tunnel)
+                .await
+                .ok();
+        }
+    });
+
+    Ok(port)
 }
